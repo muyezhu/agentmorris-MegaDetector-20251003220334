@@ -13,6 +13,10 @@ import os
 import json
 import shutil
 
+from multiprocessing.pool import Pool
+from multiprocessing.pool import ThreadPool
+from functools import partial
+
 from tqdm import tqdm
 from collections import defaultdict
 
@@ -28,7 +32,9 @@ def resize_coco_dataset(input_folder,
                         output_folder,
                         output_filename,
                         target_size=(-1,-1),
-                        correct_size_image_handling='copy'):
+                        correct_size_image_handling='copy',
+                        n_workers=1,
+                        pool_type='thread'):
     """
     Given a COCO-formatted dataset (images in input_folder, data in input_filename), resizes
     all the images to a target size (in output_folder) and scales bounding boxes accordingly.
@@ -51,6 +57,10 @@ def resize_coco_dataset(input_folder,
             attempting to preserve the same quality).  The only reason to do use 'rewrite' 'is the case where
             you're superstitious about biases coming from images in a training set being written by different
             image encoders.
+        n_workers (int, optional): number of concurrent workers, set to <= 1 to disable
+            parallelization
+        pool_type (str, optional): 'thread' or 'process', worker type to use for parallelization;
+            not used if [n_workers] <= 1
 
     Returns:
         dict: the COCO database with resized images, identical to the content of [output_filename]
@@ -65,14 +75,30 @@ def resize_coco_dataset(input_folder,
     for ann in d['annotations']:
         image_id_to_annotations[ann['image_id']].append(ann)
 
-    # For each image
+    image_id_to_image = {im['id']: im for im in d['images']}
 
-    # TODO: this is trivially parallelizable
-    #
-    # im = d['images'][0]
-    for im in tqdm(d['images']):
+    image_jobs = []
+    for im in d['images']:
+        annotations_this_image = image_id_to_annotations[im['id']]
+        annotation_bboxes = []
+        for ann in annotations_this_image:
+            if 'bbox' in ann:
+                annotation_bboxes.append(list(ann['bbox']))
+            else:
+                annotation_bboxes.append(None)
+        image_jobs.append({
+            'id': im['id'],
+            'file_name': im['file_name'],
+            'annotation_bboxes': annotation_bboxes
+        })
 
-        input_fn_relative = im['file_name']
+    def _process_image(job,
+                       input_folder,
+                       output_folder,
+                       target_size,
+                       correct_size_image_handling):
+
+        input_fn_relative = job['file_name']
         input_fn_abs = os.path.join(input_folder,input_fn_relative)
         assert os.path.isfile(input_fn_abs), "Can't find image file {}".format(input_fn_abs)
 
@@ -88,7 +114,6 @@ def resize_coco_dataset(input_folder,
         preserve_original_size = \
             (target_size[0] == -1) and (target_size[1] == -1)
 
-        # If the image is already the right size...
         if (image_is_already_target_size or preserve_original_size):
             output_w = input_w
             output_h = input_h
@@ -105,37 +130,71 @@ def resize_coco_dataset(input_folder,
             output_h = pil_im.height
             exif_preserving_save(pil_im,output_fn_abs)
 
-        im['width'] = output_w
-        im['height'] = output_h
+        updated_bboxes = []
+        for bbox in job['annotation_bboxes']:
+            if bbox is None:
+                updated_bboxes.append(None)
+                continue
 
-        # For each box
-        annotations_this_image = image_id_to_annotations[im['id']]
+            new_bbox = list(bbox)
+            if (output_w != input_w) or (output_h != input_h):
+                width_scale = output_w/input_w
+                height_scale = output_h/input_h
+                new_bbox = [
+                    bbox[0] * width_scale,
+                    bbox[1] * height_scale,
+                    bbox[2] * width_scale,
+                    bbox[3] * height_scale
+                ]
 
-        # ann = annotations_this_image[0]
-        for ann in annotations_this_image:
+            updated_bboxes.append(new_bbox)
 
-            if 'bbox' in ann:
+        return {
+            'image_id': job['id'],
+            'width': output_w,
+            'height': output_h,
+            'bboxes': updated_bboxes
+        }
 
-                # boxes are [x,y,w,h]
-                bbox = ann['bbox']
+    process_image = partial(_process_image,
+                            input_folder=input_folder,
+                            output_folder=output_folder,
+                            target_size=target_size,
+                            correct_size_image_handling=correct_size_image_handling)
 
-                # Do we need to scale this box?
-                if (output_w != input_w) or (output_h != input_h):
-                    width_scale = output_w/input_w
-                    height_scale = output_h/input_h
-                    bbox = \
-                           [bbox[0] * width_scale,
-                            bbox[1] * height_scale,
-                            bbox[2] * width_scale,
-                            bbox[3] * height_scale]
+    if n_workers > 1:
+        assert pool_type in ('thread','process'), 'Illegal pool type {}'.format(pool_type)
+        pool = None
+        try:
+            if pool_type == 'thread':
+                pool = ThreadPool(n_workers)
+            else:
+                pool = Pool(n_workers)
 
+            print('Starting a {} pool of {} workers'.format(pool_type,n_workers))
+
+            results = list(tqdm(pool.imap(process_image, image_jobs),
+                                total=len(image_jobs)))
+        finally:
+            pool.close()
+            pool.join()
+            print('Pool closed and joined for image resizing')
+    else:
+        results = []
+        for job in tqdm(image_jobs):
+            results.append(process_image(job))
+
+    for result in results:
+        im = image_id_to_image[result['image_id']]
+        im['width'] = result['width']
+        im['height'] = result['height']
+
+        annotations_this_image = image_id_to_annotations[result['image_id']]
+        assert len(annotations_this_image) == len(result['bboxes'])
+
+        for ann, bbox in zip(annotations_this_image, result['bboxes']):
+            if bbox is not None:
                 ann['bbox'] = bbox
-
-            # ...if this annotation has a box
-
-        # ...for each annotation
-
-    # ...for each image
 
     # Write output file
     with open(output_filename,'w') as f:
